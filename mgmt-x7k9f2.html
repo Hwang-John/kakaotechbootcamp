@@ -56,9 +56,13 @@
 </div>
 
 <script type="module">
-  // Firebase 초기화
-  import { db } from "./firebase.js";
-  import { collection, onSnapshot, getDocs, doc, writeBatch, setDoc, query, where, increment } from "https://www.gstatic.com/firebasejs/12.8.0/firebase-firestore.js";
+  import {
+    supabase,
+    getSetting,
+    upsertSetting,
+    subscribeToSetting,
+    subscribeToTable
+  } from "./supabase.js";
 
   // 세션 확인 - 유효하지 않으면 홈으로 리다이렉트
   function checkSession() {
@@ -113,13 +117,11 @@
   const closeInvestmentBtn = document.getElementById("closeInvestmentBtn");
   const investmentStatus = document.getElementById("investmentStatus");
 
-  const investmentSettingRef = doc(db, "settings", "investment");
-
   // 투자 시작/종료 설정
   openInvestmentBtn.onclick = async () => {
     try {
       openInvestmentBtn.disabled = true;
-      await setDoc(investmentSettingRef, { isOpen: true, updatedAt: new Date() }, { merge: true });
+      await upsertSetting("investment", { isOpen: true });
       alert("투자가 시작되었습니다.");
     } catch (error) {
       console.error("투자 시작 오류:", error);
@@ -132,7 +134,7 @@
   closeInvestmentBtn.onclick = async () => {
     try {
       closeInvestmentBtn.disabled = true;
-      await setDoc(investmentSettingRef, { isOpen: false, updatedAt: new Date() }, { merge: true });
+      await upsertSetting("investment", { isOpen: false });
       alert("투자가 종료되었습니다.");
     } catch (error) {
       console.error("투자 종료 오류:", error);
@@ -160,11 +162,13 @@
 
       const teamId = `team_${Date.now()}`;
 
-      await setDoc(doc(db, "teams", teamId), {
+      const { error } = await supabase.from("teams").insert({
+        id: teamId,
         name: teamName,
-        totalInvestment: 0,
-        createdAt: new Date()
+        total_investment: 0
       });
+
+      if (error) throw error;
 
       alert(`팀 "${teamName}"이 추가되었습니다!`);
       teamNameInput.value = "";
@@ -188,17 +192,8 @@
       resetBtn.disabled = true;
       resetBtn.innerText = "초기화 중...";
 
-      const batch = writeBatch(db);
-      const collectionNames = ["users", "teams", "investments"];
-
-      for (const collectionName of collectionNames) {
-        const snapshot = await getDocs(collection(db, collectionName));
-        snapshot.forEach((docSnap) => {
-          batch.delete(doc(db, collectionName, docSnap.id));
-        });
-      }
-
-      await batch.commit();
+      const { error } = await supabase.rpc("reset_all_data");
+      if (error) throw error;
 
       alert("초기화가 완료되었습니다!");
     } catch (error) {
@@ -363,31 +358,54 @@
     });
   }
 
-  // Firestore에서 팀 데이터를 실시간으로 받아오기
-  onSnapshot(collection(db, "teams"), snapshot => {
-    latestTeams = [];
-    snapshot.forEach(docu => {
-      latestTeams.push({ id: docu.id, data: docu.data() });
-    });
+  async function loadTeams() {
+    const { data, error } = await supabase
+      .from("teams")
+      .select("id, name, total_investment, created_at")
+      .order("created_at", { ascending: true });
+
+    if (error) throw error;
+
+    latestTeams = (data || []).map((team) => ({
+      id: team.id,
+      data: {
+        name: team.name,
+        totalInvestment: team.total_investment || 0
+      }
+    }));
     renderTeamInvestments(latestTeams);
-  });
+  }
 
-  onSnapshot(collection(db, "users"), snapshot => {
-    latestUsers = [];
-    snapshot.forEach(docu => {
-      latestUsers.push({ id: docu.id, data: docu.data() });
-    });
+  async function loadUsers() {
+    const { data, error } = await supabase
+      .from("users")
+      .select("id, name, remaining_money, created_at")
+      .order("created_at", { ascending: true });
+
+    if (error) throw error;
+
+    latestUsers = (data || []).map((user) => ({
+      id: user.id,
+      data: {
+        name: user.name,
+        remainingMoney: user.remaining_money || 0
+      }
+    }));
     renderTeamMoneyStatus();
-  });
+  }
 
-  // Firestore에서 투자 데이터를 실시간으로 받아오기
-  onSnapshot(collection(db, "investments"), snapshot => {
+  async function loadInvestments() {
+    const { data, error } = await supabase
+      .from("investments")
+      .select("id, user_name, team_id, amount, created_at");
+
+    if (error) throw error;
+
     const nextMap = new Map();
     const nextUserMap = new Map();
-    snapshot.forEach(docu => {
-      const investment = docu.data();
-      const teamId = investment.teamId;
-      const investor = investment.user;
+    (data || []).forEach((investment) => {
+      const teamId = investment.team_id;
+      const investor = investment.user_name;
       const amount = Number(investment.amount) || 0;
       if (!teamId || !investor) return;
 
@@ -404,13 +422,33 @@
 
     renderTeamInvestments(latestTeams);
     renderTeamMoneyStatus();
-  });
+  }
 
-  // 투자 상태 실시간 표시
-  onSnapshot(investmentSettingRef, (snap) => {
-    const isOpen = snap.exists() ? !!snap.data().isOpen : true;
+  async function loadInvestmentStatus() {
+    const setting = await getSetting("investment");
+    const isOpen = setting?.isOpen ?? true;
     investmentStatus.innerText = isOpen ? "현재 상태: 투자 진행 중" : "현재 상태: 투자 종료";
-  });
+  }
+
+  async function initializeDashboard() {
+    try {
+      await Promise.all([
+        loadTeams(),
+        loadUsers(),
+        loadInvestments(),
+        loadInvestmentStatus()
+      ]);
+    } catch (error) {
+      console.error("관리자 데이터 로드 오류:", error);
+      alert("관리자 데이터를 불러오는 중 오류가 발생했습니다: " + error.message);
+    }
+  }
+
+  initializeDashboard();
+  subscribeToTable("teams", loadTeams);
+  subscribeToTable("users", loadUsers);
+  subscribeToTable("investments", loadInvestments);
+  subscribeToSetting("investment", loadInvestmentStatus);
 
 
   // 팀별 데이터 삭제 버튼 핸들러 (이벤트 위임)
@@ -431,36 +469,11 @@
       button.disabled = true;
       button.innerText = "삭제 중...";
 
-      const batch = writeBatch(db);
-      const refundByUser = new Map();
-
-      // 팀 문서 삭제
-      batch.delete(doc(db, "teams", teamId));
-
-      // 해당 팀의 투자 기록 삭제
-      const investmentsSnapshot = await getDocs(
-        query(collection(db, "investments"), where("teamId", "==", teamId))
-      );
-      investmentsSnapshot.forEach((docSnap) => {
-        const investment = docSnap.data() || {};
-        const investor = investment.user;
-        const amount = Number(investment.amount) || 0;
-        if (investor && amount > 0) {
-          refundByUser.set(investor, (refundByUser.get(investor) || 0) + amount);
-        }
-        batch.delete(doc(db, "investments", docSnap.id));
+      const { error } = await supabase.rpc("delete_team_with_refund", {
+        p_team_id: teamId
       });
 
-      refundByUser.forEach((amount, investor) => {
-        const userRef = doc(db, "users", investor);
-        batch.set(
-          userRef,
-          { name: investor, remainingMoney: increment(amount) },
-          { merge: true }
-        );
-      });
-
-      await batch.commit();
+      if (error) throw error;
 
       alert(`"${teamName}" 데이터가 삭제되었습니다.`);
     } catch (error) {

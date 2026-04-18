@@ -11,7 +11,7 @@
 <!-- 네비게이션 바 -->
 <nav class="navbar">
   <a href="index.html" class="nav-home">홈</a>
-  <a href="admin.html" class="nav-admin">관리자</a>
+  <a href="admin-gate.html" class="nav-admin">관리자</a>
 </nav>
 
 <!-- 팀 이름 및 투자 입력 -->
@@ -42,10 +42,11 @@
 </div>
 
 <script type="module">
-import { db } from "./firebase.js";
 import {
-  doc, getDoc, updateDoc, setDoc, collection, runTransaction, onSnapshot
-} from "https://www.gstatic.com/firebasejs/12.8.0/firebase-firestore.js";
+  supabase,
+  getSetting,
+  subscribeToSetting
+} from "./supabase.js";
 
 // 사용자 이름과 URL에서 팀 ID 가져오기
 const user = localStorage.getItem("user");
@@ -62,11 +63,6 @@ if (!teamId) {
   alert("잘못된 접근입니다");
   location.href = "index.html";
 }
-
-// Firestore 참조 생성
-const teamRef = doc(db, "teams", teamId);
-const userRef = doc(db, "users", user);
-const investmentSettingRef = doc(db, "settings", "investment");
 
 const investBtn = document.getElementById("investBtn");
 const confirmModal = document.getElementById("confirmModal");
@@ -97,27 +93,40 @@ function applyInvestmentStatus() {
 // 팀 데이터 로드 함수
 async function loadTeam() {
   try {
-    const [teamSnap, userSnap] = await Promise.all([
-      getDoc(teamRef),
-      getDoc(userRef)
+    const [
+      { data: teamData, error: teamError },
+      { data: userData, error: userError }
+    ] = await Promise.all([
+      supabase
+        .from("teams")
+        .select("id, name, total_investment")
+        .eq("id", teamId)
+        .maybeSingle(),
+      supabase
+        .from("users")
+        .select("id, remaining_money")
+        .eq("id", user)
+        .maybeSingle()
     ]);
 
-    if (!teamSnap.exists()) {
+    if (teamError) throw teamError;
+    if (userError) throw userError;
+
+    if (!teamData) {
       alert("존재하지 않는 팀입니다");
       location.href = "index.html";
       return;
     }
 
-    if (!userSnap.exists()) {
+    if (!userData) {
       alert("사용자 정보를 찾을 수 없습니다");
       location.href = "index.html";
       return;
     }
 
-    const teamData = teamSnap.data();
     const teamName = teamData.name || "";
     currentTeamName = teamName;
-    remainingMoneyCache = userSnap.data().remainingMoney || 0;
+    remainingMoneyCache = userData.remaining_money || 0;
 
     if (teamName === user) {
       alert("본인의 팀은 투자할 수 없습니다");
@@ -128,12 +137,17 @@ async function loadTeam() {
     document.getElementById("teamName").innerText = teamName;
 
     const investId = `${user}_${teamId}`;
-    const investRef = doc(db, "investments", investId);
-    const investSnap = await getDoc(investRef);
+    const { data: investmentData, error: investmentError } = await supabase
+      .from("investments")
+      .select("id")
+      .eq("id", investId)
+      .maybeSingle();
+
+    if (investmentError) throw investmentError;
 
     const badgeElement = document.getElementById("investmentBadge");
     badgeElement.className = "badge";
-    if (investSnap.exists()) {
+    if (investmentData) {
       hasInvested = true;
       badgeElement.innerText = "투자 완료";
       badgeElement.classList.add("badge-invested");
@@ -152,14 +166,20 @@ async function loadTeam() {
 // 로드 팀 데이터 호출
 loadTeam();
 
-// 투자 가능 여부 실시간 확인
-onSnapshot(investmentSettingRef, (snap) => {
-  isInvestmentOpen = snap.exists() ? !!snap.data().isOpen : true;
-  if (!isInvestmentOpen) {
-    alert("투자가 종료되었습니다.");
+async function loadInvestmentStatus() {
+  try {
+    const setting = await getSetting("investment");
+    const nextOpen = setting?.isOpen ?? true;
+    const wasOpen = isInvestmentOpen;
+    isInvestmentOpen = nextOpen;
+    if (wasOpen && !nextOpen) {
+      alert("투자가 종료되었습니다.");
+    }
+    applyInvestmentStatus();
+  } catch (error) {
+    console.error("투자 상태 로드 오류:", error);
   }
-  applyInvestmentStatus();
-});
+}
 
 const amountInput = document.getElementById("amount");
 const amountHangulEl = document.getElementById("amountHangul");
@@ -247,54 +267,13 @@ async function executeInvestment() {
   if (remainingMoneyCache < amount) return alert("잔액이 부족합니다");
 
   try {
-    // Transaction을 사용하여 동시성 문제 방지
-    await runTransaction(db, async (transaction) => {
-      const investId = `${user}_${teamId}`;
-      const investRef = doc(db, "investments", investId);
-
-      // 중복 투자 확인
-      const investSnap = await transaction.get(investRef);
-      if (investSnap.exists()) {
-        throw new Error("이미 투자한 팀입니다");
-      }
-
-      // 사용자 및 팀 정보 가져오기
-      const userSnap = await transaction.get(userRef);
-      if (!userSnap.exists()) {
-        throw new Error("사용자 정보를 찾을 수 없습니다");
-      }
-
-      const userData = userSnap.data();
-      const remainingMoney = userData.remainingMoney || 0;
-
-      if (remainingMoney < amount) {
-        throw new Error("잔액이 부족합니다");
-      }
-
-      const teamSnap = await transaction.get(teamRef);
-      if (!teamSnap.exists()) {
-        throw new Error("팀 정보를 찾을 수 없습니다");
-      }
-
-      const teamData = teamSnap.data();
-      const totalInvestment = teamData.totalInvestment || 0;
-
-      // 트랜잭션 내 업데이트 수행
-      transaction.update(userRef, {
-        remainingMoney: remainingMoney - amount
-      });
-
-      transaction.update(teamRef, {
-        totalInvestment: totalInvestment + amount
-      });
-
-      transaction.set(investRef, {
-        user,
-        teamId,
-        amount,
-        timestamp: new Date()
-      });
+    const { error } = await supabase.rpc("process_investment", {
+      p_user: user,
+      p_team_id: teamId,
+      p_amount: amount
     });
+
+    if (error) throw error;
 
     alert("투자가 완료되었습니다");
     location.href = "index.html";
@@ -319,6 +298,9 @@ modalConfirm.addEventListener("click", async () => {
   closeConfirmModal();
   await executeInvestment();
 });
+
+loadInvestmentStatus();
+subscribeToSetting("investment", loadInvestmentStatus);
 </script>
 </body>
 </html>

@@ -62,11 +62,12 @@
 </div>
 
 <script type="module">
-import { db } from "./firebase.js";
 import {
-  doc, setDoc, getDoc,
-  collection, onSnapshot, query, where
-} from "https://www.gstatic.com/firebasejs/12.8.0/firebase-firestore.js";
+  supabase,
+  getSetting,
+  subscribeToSetting,
+  subscribeToTable
+} from "./supabase.js";
 
 const startBtn = document.getElementById("startBtn");
 const usernameInput = document.getElementById("username");
@@ -83,7 +84,6 @@ const progressBar = document.getElementById("progressBar");
 const progressLabels = document.querySelector(".progress-labels");
 const moneyTitle = document.getElementById("money");
 
-const investmentSettingRef = doc(db, "settings", "investment");
 let isInvestmentOpen = true;
 
 const userName = localStorage.getItem("user");
@@ -125,10 +125,15 @@ function applyInvestmentStatusUI() {
   if (moneyTitle) moneyTitle.style.display = "none";
 }
 
-onSnapshot(investmentSettingRef, (snap) => {
-  isInvestmentOpen = snap.exists() ? !!snap.data().isOpen : true;
-  applyInvestmentStatusUI();
-});
+async function loadInvestmentStatus() {
+  try {
+    const setting = await getSetting("investment");
+    isInvestmentOpen = setting?.isOpen ?? true;
+    applyInvestmentStatusUI();
+  } catch (error) {
+    console.error("투자 상태 로드 오류:", error);
+  }
+}
 
 // 로그아웃
 logoutBtn.onclick = () => {
@@ -144,8 +149,15 @@ startBtn.onclick = async () => {
 
   try {
     // 기존 사용자 확인
-    const userDoc = await getDoc(doc(db, "users", name));
-    if (userDoc.exists()) {
+    const { data: userDoc, error: userError } = await supabase
+      .from("users")
+      .select("id")
+      .eq("id", name)
+      .maybeSingle();
+
+    if (userError) throw userError;
+
+    if (userDoc) {
       // 이미 존재하는 사용자는 로그인만
       localStorage.setItem("user", name);
       updateLoginUI(name);
@@ -154,11 +166,13 @@ startBtn.onclick = async () => {
     }
 
     // 새 사용자 생성
-    await setDoc(doc(db, "users", name), {
+    const { error: insertError } = await supabase.from("users").insert({
+      id: name,
       name,
-      remainingMoney: 10000000,
-      createdAt: new Date()
+      remaining_money: 10000000
     });
+
+    if (insertError) throw insertError;
 
     localStorage.setItem("user", name);
     updateLoginUI(name);
@@ -174,10 +188,16 @@ async function loadMoney() {
   if (!userName) return;
 
   try {
-    const snap = await getDoc(doc(db, "users", userName));
-    if (snap.exists()) {
-      const userData = snap.data();
-      const remainingMoney = userData.remainingMoney || 0;
+    const { data: userData, error } = await supabase
+      .from("users")
+      .select("remaining_money")
+      .eq("id", userName)
+      .maybeSingle();
+
+    if (error) throw error;
+
+    if (userData) {
+      const remainingMoney = userData.remaining_money || 0;
 
       // 1️⃣ 투자금 텍스트 업데이트
       moneyEl.innerText = `남은 투자금: ${remainingMoney.toLocaleString()}원`;
@@ -208,6 +228,53 @@ let investedTeamIds = new Set();
 let investedAmounts = new Map();
 let latestTeams = [];
 
+async function loadTeams() {
+  try {
+    const { data, error } = await supabase
+      .from("teams")
+      .select("id, name, total_investment, created_at")
+      .order("created_at", { ascending: true });
+
+    if (error) throw error;
+
+    latestTeams = (data || []).map((team) => ({
+      id: team.id,
+      data: {
+        name: team.name,
+        totalInvestment: team.total_investment || 0
+      }
+    }));
+    renderTeams();
+  } catch (error) {
+    console.error("팀 목록 로드 오류:", error);
+  }
+}
+
+async function loadMyInvestments() {
+  if (!userName) return;
+
+  try {
+    const { data, error } = await supabase
+      .from("investments")
+      .select("team_id, amount")
+      .eq("user_name", userName);
+
+    if (error) throw error;
+
+    investedTeamIds = new Set();
+    investedAmounts = new Map();
+    (data || []).forEach((invest) => {
+      if (invest.team_id) {
+        investedTeamIds.add(invest.team_id);
+        investedAmounts.set(invest.team_id, invest.amount || 0);
+      }
+    });
+    renderTeams();
+  } catch (error) {
+    console.error("내 투자 목록 로드 오류:", error);
+  }
+}
+
 function renderTeams() {
   teamsEl.innerHTML = "";
   latestTeams.forEach(({ id, data }) => {
@@ -230,33 +297,17 @@ function renderTeams() {
   });
 }
 
-// 3️⃣ 팀 리스트 실시간 표시
-onSnapshot(collection(db, "teams"), snapshot => {
-  latestTeams = [];
-  snapshot.forEach(docu => {
-    latestTeams.push({ id: docu.id, data: docu.data() });
-  });
-  renderTeams();
-});
-
-// 4️⃣ 내 투자 여부 실시간 표시
-if (userName) {
-  const q = query(collection(db, "investments"), where("user", "==", userName));
-  onSnapshot(q, snapshot => {
-    investedTeamIds = new Set();
-    investedAmounts = new Map();
-    snapshot.forEach(docu => {
-      const invest = docu.data();
-      if (invest.teamId) {
-        investedTeamIds.add(invest.teamId);
-        investedAmounts.set(invest.teamId, invest.amount || 0);
-      }
-    });
-    renderTeams();
-  });
-}
-
+loadInvestmentStatus();
+loadTeams();
+loadMyInvestments();
 loadMoney();
+
+subscribeToSetting("investment", loadInvestmentStatus);
+subscribeToTable("teams", loadTeams);
+subscribeToTable("users", loadMoney);
+if (userName) {
+  subscribeToTable("investments", loadMyInvestments);
+}
 
 // 투자 완료 팀 진입 차단
 teamsEl.addEventListener("click", (event) => {

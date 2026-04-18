@@ -21,8 +21,7 @@
 </div>
 
 <script type="module">
-  import { db } from "./firebase.js";
-  import { doc, getDoc } from "https://www.gstatic.com/firebasejs/12.8.0/firebase-firestore.js";
+  import { getSetting } from "./supabase.js";
 
   const passwordInput = document.getElementById("passwordInput");
   const loginButton = document.getElementById("loginButton");
@@ -62,18 +61,16 @@
       // 입력된 비밀번호를 해시화
       const hashedInput = await hashPassword(enteredPassword);
 
-      // Firebase에서 저장된 비밀번호 해시 가져오기
-      const adminDoc = await getDoc(doc(db, "settings", "admin"));
+      const adminData = await getSetting("admin");
 
-      if (!adminDoc.exists()) {
-        errorText.innerText = "관리자 설정이 없습니다. Firebase에서 설정해주세요.";
+      if (!adminData) {
+        errorText.innerText = "관리자 설정이 없습니다. Supabase에서 설정해주세요.";
         errorText.style.display = "block";
         loadingText.style.display = "none";
         loginButton.disabled = false;
         return;
       }
 
-      const adminData = adminDoc.data();
       const storedHash = adminData.passwordHash;
 
       if (hashedInput === storedHash) {
@@ -127,13 +124,10 @@
       // 유효한 세션이 있음 - 관리자 페이지 URL 가져와서 이동
       try {
         loadingText.style.display = "block";
-        const adminDoc = await getDoc(doc(db, "settings", "admin"));
-        if (adminDoc.exists()) {
-          const adminPageUrl = adminDoc.data().adminPageUrl;
-          if (adminPageUrl) {
-            location.href = adminPageUrl;
-            return;
-          }
+        const adminData = await getSetting("admin");
+        if (adminData?.adminPageUrl) {
+          location.href = adminData.adminPageUrl;
+          return;
         }
       } catch (error) {
         console.error("세션 확인 오류:", error);
